@@ -58,6 +58,8 @@ extra auto-trailing exit the reels skip.
 
 ```
 MQL5/Experts/MAHustler_QuantEA/MAHustler_QuantEA.mq5   # the Expert Advisor
+MQL5/Presets/MAHustler_QuantEA_Aggressive.set          # aggressive profile (tester-ready)
+MQL5/Presets/MAHustler_QuantEA_Survival.set            # robustness-first profile
 backtester/quant_grid.py                                # reference engine (stdlib only)
 backtester/synthetic.py                                 # regime-switching synthetic data
 backtester/backtest.py                                  # CLI runner
@@ -86,6 +88,68 @@ If the equity stop-out fires, the EA closes everything and writes a halt flag
 (persisted in MT5 Global Variables). New entries stay blocked across restarts.
 To clear it, set **`InpResetHaltOnInit = true`**, restart the EA, then set it
 back to false.
+
+## Using the shipped `.set` presets
+
+Two ready-to-load parameter presets live in [`MQL5/Presets/`](MQL5/Presets/).
+They contain exactly the EA's 39 inputs and nothing that doesn't exist, so they
+load cleanly on any current MT5 build.
+
+| File | Purpose | Key settings |
+|---|---|---|
+| `MAHustler_QuantEA_Aggressive.set` | The aggressive profile, tuned for Strategy Tester runs (spread filter **off**, halt auto-reset) | 0.10 lot anchor, ×1.30 multiplier, 8 levels, step 150, TP $30, trail $20/$10, hedge at $100, 25% equity stop-out |
+| `MAHustler_QuantEA_Survival.set` | Robustness-first profile (still not a profit promise) | 0.01 lot fixed, 6 levels, step 300, TP $15, trail $10/$5, hedge at $50, 15% equity stop-out |
+
+Both presets set `InpMaxSpreadPoints=0` (filter disabled) — the tester often
+generates wider-than-live spreads, and a spread filter is the #1 reason this EA
+appears to "do nothing" there. Enable a real filter for live trading.
+
+To load: copy the `.set` file to your terminal's `MQL5\Presets\` folder
+(File → Open Data Folder), open Strategy Tester → **Inputs** tab → **Load...**,
+pick the file, then run the test. If your build only shows a plain parameter
+list, copy the values over manually — the files are plain `key=value` text.
+Enum values are stored as integers (`InpGridMode`: 0=BuyOnly, 1=SellOnly,
+2=Both; `InpLotMode`: 0=Fixed, 1=Multiplier, 2=Additive).
+
+## Troubleshooting: EA places no trades in the Strategy Tester
+
+Work down this list in order — with `InpDiagnostics=true` the EA prints its own
+startup line (`QEA diag: symbol=... spread_now=... filling=... margin_mode=...`)
+to the **Experts** tab, which answers most of these questions directly:
+
+1. **Did it compile?** MetaEditor → F7. Look for `0 error(s)`. If you see
+   `unexpected token 'group'`, your terminal is too old for `input group` —
+   update MT5, or ask and we will ship a build without them. A chart with no
+   "smiley face" EA icon is not running at all.
+2. **Read the Experts tab.** A line `QEA: entries blocked - spread ...` means
+   exactly that: the tester's simulated spread exceeds `InpMaxSpreadPoints`
+   (30 by default). Set it to **0** (both presets do) or run on a
+   tighter-spread symbol. A `... outside time filter` line means the session
+   window excludes the test period. A `... halt is latched` line means a
+   previous stop-out persisted; set `InpResetHaltOnInit=true` once.
+3. **No history, no ticks.** Strategy Tester → pick `Every tick based on real
+   ticks` (best) or at least `1 minute OHLC`; in MetaTrader go to
+   Tools → History Center (F2), download the symbol's history, and make sure
+   the date range contains **trading days** (a range over weekends only = zero
+   ticks = zero trades).
+4. **Netting account.** If the tester uses a netting/exchange account, a Buy
+   grid and a Sell grid net each other out. Use a hedging account, or set
+   `InpGridMode=0` (Buy only) / `1` (Sell only).
+5. **Margin rejection.** With the aggressive preset, baskets can grow past
+   $10k+ of margin. Use a tester deposit **≥ $10,000** and leverage ≥ 1:100,
+   or the fill errors out with retcode `10019` (no money) and the EA journals
+   it on the Experts tab.
+6. **Filling mode mismatch.** Brokers/testers sometimes reject the filling
+   chosen by default (retcode `10030`). The EA now auto-detects the symbol's
+   filling mode and walks FOK → IOC → RETURN on rejection; check the Experts
+   tab for `order filled after filling-mode fallback` or the final retcode it
+   logs.
+7. **Wrong symbol/hours.** Test on liquid majors (EURUSD) with a range covering
+   normal London/NY hours; thin symbols in the tester have wide simulated
+   spreads and stall out-of-session ticks.
+
+If it still doesn't trade after all this, paste the Experts-tab lines from the
+run — they will pinpoint the blocker.
 
 ## Quick start — Python backtester
 
@@ -143,8 +207,12 @@ None of this is a promise. These numbers describe this synthetic series only.
 | Input | Default | Meaning |
 |---|---|---|
 | `InpMagic` | 20261228 | Magic number; hedge positions use *magic+1* |
+| `InpCommentPrefix` | QEA | Order comment prefix |
 | `InpGridMode` | `GRID_BOTH` | Buy / sell / both grids (both = hedging account) |
 | `InpSlippagePoints` | 20 | Max deviation for executions |
+| `InpVerboseLog` | true | Verbose journal logging |
+| `InpDiagnostics` | true | Print startup diagnostics + entry-block reasons |
+| `InpResetHaltOnInit` | false | Clear a latched equity stop-out halt on start |
 | `InpGridStepPoints` | 150 | Grid spacing (points) |
 | `InpMaxGridLevels` | 8 | Hard cap on levels incl. anchor |
 | `InpInitialOrders` | 1 | Anchor positions per direction |

@@ -61,6 +61,7 @@ input string   InpCommentPrefix      = "QEA";           // Order comment prefix
 input ENUM_GRID_MODE InpGridMode     = GRID_BOTH;       // Grid direction
 input int      InpSlippagePoints     = 20;              // Max slippage / deviation (points)
 input bool     InpVerboseLog         = true;            // Detailed journal logging
+input bool     InpDiagnostics        = true;            // Log startup diagnostics + reasons entries are blocked
 input bool     InpResetHaltOnInit    = false;           // Reset equity stop-out halt on (re)start
 
 //--- Grid -----------------------------------------------------------
@@ -122,6 +123,7 @@ input bool     InpShowPanel          = true;            // Show status panel (Co
 CTrade         trade;
 bool           g_isHedgingAccount = true;
 datetime       g_lastDraw         = 0;
+datetime       g_lastBlockLog     = 0;
 
 
 struct BasketStats
@@ -245,9 +247,79 @@ BasketStats CollectStats(ENUM_POSITION_TYPE type, bool isHedge)
    return st;
 }
 
+double CurrentSpreadPoints()
+{
+   return (SymbolInfoDouble(_Symbol, SYMBOL_ASK)
+         -  SymbolInfoDouble(_Symbol, SYMBOL_BID)) / PointSize();
+}
+
+// Pick the filling mode the SYMBOL actually supports.
+// Strategy Tester symbols sometimes report SYMBOL_FILLING_MODE = 0; RETURN is the
+// safest fallback there. Prevents the classic 10030 "invalid filling mode" that
+// makes an EA silently place zero orders in the tester.
+ENUM_ORDER_TYPE_FILLING SelectFilling()
+{
+   long mode = SymbolInfoInteger(_Symbol, SYMBOL_FILLING_MODE);
+   if((mode & SYMBOL_FILLING_FOK) != 0) return ORDER_FILLING_FOK;
+   if((mode & SYMBOL_FILLING_IOC) != 0) return ORDER_FILLING_IOC;
+   return ORDER_FILLING_RETURN;
+}
+
+string FillingName()
+{
+   ENUM_ORDER_TYPE_FILLING f = SelectFilling();
+   if(f == ORDER_FILLING_FOK)    return "FOK";
+   if(f == ORDER_FILLING_IOC)    return "IOC";
+   return "RETURN";
+}
+
+// Throttled logging of WHY an entry was blocked (max one line per 30s)
+void LogBlocked(string reason)
+{
+   if(!InpDiagnostics) return;
+   datetime now = TimeCurrent();
+   if(now - g_lastBlockLog < 30) return;
+   g_lastBlockLog = now;
+   PrintFormat("QEA: entries blocked - %s", reason);
+}
+
 //+------------------------------------------------------------------+
 //| Order helpers                                                     |
 //+------------------------------------------------------------------+
+// Send a market order; if the broker/tester rejects the filling mode, walk
+// the remaining filling modes instead of failing mute.
+bool SendMarket(ENUM_POSITION_TYPE type, double lots, string comment)
+{
+   ENUM_ORDER_TYPE_FILLING fills[3] = { ORDER_FILLING_FOK, ORDER_FILLING_IOC, ORDER_FILLING_RETURN };
+
+   ENUM_ORDER_TYPE_FILLING order[3];
+   int idx = 0;
+   ENUM_ORDER_TYPE_FILLING pref = SelectFilling();
+   order[idx++] = pref;
+   for(int i = 0; i < 3; i++)
+      if(fills[i] != pref) order[idx++] = fills[i];
+
+   for(int i = 0; i < 3; i++)
+   {
+      trade.SetTypeFilling(order[i]);
+      bool ok = (type == POSITION_TYPE_BUY)
+                ? trade.Buy(lots, _Symbol, 0.0, 0.0, 0.0, comment)
+                : trade.Sell(lots, _Symbol, 0.0, 0.0, 0.0, comment);
+      if(ok)
+      {
+         if(i > 0 && InpVerboseLog)
+            PrintFormat("QEA: order filled after filling-mode fallback (attempt %d)", i + 1);
+         return true;
+      }
+      // 10030 (TRADE_RETCODE_INVALID_FILL) -> try the next filling mode.
+      // Any other error: stop, retrying the same order can only double-fill risk.
+      if(trade.ResultRetcode() != TRADE_RETCODE_INVALID_FILL)
+         return false;
+   }
+   return false;
+}
+
+
 bool OpenPosition(ENUM_POSITION_TYPE type, double lots, bool isHedge, string reason)
 {
    lots = NormalizeLots(lots);
@@ -263,12 +335,9 @@ bool OpenPosition(ENUM_POSITION_TYPE type, double lots, bool isHedge, string rea
 
    trade.SetExpertMagicNumber(MagicFor(isHedge));
    trade.SetDeviationInPoints(InpSlippagePoints);
-   trade.SetTypeFillingBySymbol(_Symbol);
 
    string comment = GridComment(isHedge, type);
-   bool ok = (type == POSITION_TYPE_BUY)
-             ? trade.Buy(lots, _Symbol, 0.0, 0.0, 0.0, comment)
-             : trade.Sell(lots, _Symbol, 0.0, 0.0, 0.0, comment);
+   bool ok = SendMarket(type, lots, comment);
    if(!ok)
       PrintFormat("QEA: %s %s %.2f FAILED: retcode=%d %s",
                   isHedge ? "HEDGE" : "GRID",
@@ -324,9 +393,7 @@ void CloseEverything(string reason)
 bool SpreadOK()
 {
    if(InpMaxSpreadPoints <= 0) return true;
-   double spread = (SymbolInfoDouble(_Symbol, SYMBOL_ASK)
-                  - SymbolInfoDouble(_Symbol, SYMBOL_BID)) / PointSize();
-   return spread <= InpMaxSpreadPoints;
+   return CurrentSpreadPoints() <= InpMaxSpreadPoints;
 }
 
 bool TimeOK()
@@ -531,7 +598,23 @@ bool DirectionAllowed(ENUM_POSITION_TYPE type)
 void TryAnchor(ENUM_POSITION_TYPE type)
 {
    if(!DirectionAllowed(type)) return;
-   if(HaltActive() || !SpreadOK() || !TimeOK()) return;
+   if(HaltActive())
+   {
+      LogBlocked("equity stop-out halt is latched (clear with InpResetHaltOnInit=true)");
+      return;
+   }
+   if(!SpreadOK())
+   {
+      LogBlocked(StringFormat("spread %.1f pts > InpMaxSpreadPoints=%d (set 0 to disable)",
+                              CurrentSpreadPoints(), InpMaxSpreadPoints));
+      return;
+   }
+   if(!TimeOK())
+   {
+      LogBlocked(StringFormat("outside time filter %02d:00-%02d:00 server time",
+                              InpTimeStartHour, InpTimeEndHour));
+      return;
+   }
 
    BasketStats st = CollectStats(type, false);
    if(st.count > 0) return;                    // basket already running
@@ -626,7 +709,27 @@ int OnInit()
 
    trade.SetExpertMagicNumber(InpMagic);
    trade.SetDeviationInPoints(InpSlippagePoints);
-   trade.SetTypeFillingBySymbol(_Symbol);
+   trade.SetTypeFilling(SelectFilling());
+
+   // Diagnostics: the fastest way to debug "EA places no trades" in the tester
+   if(InpDiagnostics)
+   {
+      PrintFormat("QEA diag: symbol=%s digits=%d point=%.5f vol_min=%.2f vol_step=%.2f "
+                  "spread_now=%.1f pts filling=%s margin_mode=%s deposit(bal)=%.2f equity=%.2f",
+                  _Symbol,
+                  (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS),
+                  PointSize(),
+                  SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN),
+                  SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP),
+                  CurrentSpreadPoints(),
+                  FillingName(),
+                  AccountMarginModeDescription(),
+                  AccountInfoDouble(ACCOUNT_BALANCE),
+                  AccountInfoDouble(ACCOUNT_EQUITY));
+      if(CurrentSpreadPoints() > InpMaxSpreadPoints && InpMaxSpreadPoints > 0)
+         PrintFormat("QEA diag: WARNING current spread (%.1f) exceeds InpMaxSpreadPoints (%d) - the EA will not open positions until it narrows. Set it to 0 to disable the filter.",
+                     CurrentSpreadPoints(), InpMaxSpreadPoints);
+   }
 
    PrintFormat("QEA v2.0 initialized on %s | mode=%s | step=%d pts | maxLevels=%d | baseLot=%.2f | x%.2f",
                _Symbol, AccountMarginModeDescription(), InpGridStepPoints, InpMaxGridLevels,
