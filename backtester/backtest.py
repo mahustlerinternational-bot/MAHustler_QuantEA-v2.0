@@ -56,6 +56,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-top-up", action="store_true")
     p.add_argument("--no-equity-stopout", action="store_true")
     p.add_argument("--equity-stopout-pct", type=float, default=25.0)
+    p.add_argument("--trend-filter", action="store_true", help="only trade grids aligned with fast/slow EMA trend")
+    p.add_argument("--trend-fast", type=int, default=20)
+    p.add_argument("--trend-slow", type=int, default=50)
+    p.add_argument("--atr-step", action="store_true", help="grid step scales with ATR (max(fixed step, ATR x mult))")
+    p.add_argument("--atr-period", type=int, default=14)
+    p.add_argument("--atr-mult", type=float, default=0.4)
     p.add_argument("--spread-points", type=float, default=8.0)
     p.add_argument("--point", type=float, default=0.00001)
     p.add_argument("--contract-size", type=float, default=100_000.0)
@@ -93,6 +99,12 @@ def main() -> int:
         top_up_hedge=not args.no_top_up,
         use_equity_stopout=not args.no_equity_stopout,
         equity_stopout_pct=args.equity_stopout_pct,
+        use_trend_filter=args.trend_filter,
+        trend_fast=args.trend_fast,
+        trend_slow=args.trend_slow,
+        use_atr_step=args.atr_step,
+        atr_period=args.atr_period,
+        atr_step_multiplier=args.atr_mult,
         point=args.point,
         contract_size=args.contract_size,
         spread_points=args.spread_points,

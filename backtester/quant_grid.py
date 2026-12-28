@@ -70,6 +70,17 @@ class GridEAConfig:
     equity_stopout_pct: float = 25.0
     equity_stopout_money: float = 0.0
 
+    # trend filter (approx: EMAs computed on the loaded/synthetic bar series;
+    # the EA uses InpTrendTimeframe, so MT5 tests differ - see README)
+    use_trend_filter: bool = False
+    trend_fast: int = 20
+    trend_slow: int = 50
+
+    # ATR-scaled grid step
+    use_atr_step: bool = False
+    atr_period: int = 14
+    atr_step_multiplier: float = 0.4
+
     # instrument / account model
     point: float = 0.00001           # 5-digit forex
     contract_size: float = 100_000.0  # 1 lot = 100k units of base currency
@@ -143,6 +154,10 @@ class QuantGridEngine:
 
         self.close_events: List[CloseEvent] = []
         self.equity_curve: List[float] = []
+
+        self._closes: List[float] = []
+        self._trs: List[float] = []
+        self._prev_close: Optional[float] = None
 
     # ---------------------------------------------------------- helpers
     def _next_ticket(self) -> int:
@@ -259,11 +274,66 @@ class QuantGridEngine:
                 return "trailing stop"
         return None
 
+    # ----------------------------------------------------- indicators
+    @staticmethod
+    def _ema(values: List[float], period: int) -> Optional[float]:
+        if len(values) < period:
+            return None
+        sma = sum(values[:period]) / period
+        ema = sma
+        k = 2.0 / (period + 1)
+        for v in values[period:]:
+            ema = (v - ema) * k + ema
+        return ema
+
+    def _atr(self) -> Optional[float]:
+        n = self.cfg.atr_period
+        if len(self._trs) < n:
+            return None
+        return sum(self._trs[-n:]) / n
+
+    def _step_price(self) -> float:
+        step = self.cfg.step_price()
+        if self.cfg.use_atr_step:
+            atr = self._atr()
+            if atr is not None and atr > 0:
+                step = max(step, atr * self.cfg.atr_step_multiplier)
+        return step
+
+    def _trend_bias(self) -> int:
+        if not self.cfg.use_trend_filter:
+            return 0
+        fast = self._ema(self._closes, self.cfg.trend_fast)
+        slow = self._ema(self._closes, self.cfg.trend_slow)
+        if fast is None or slow is None:
+            return 0
+        if fast > slow:
+            return 1
+        if fast < slow:
+            return -1
+        return 0
+
+    def _trend_allows(self, side: str) -> bool:
+        bias = self._trend_bias()
+        if bias > 0 and side != "buy":
+            return False
+        if bias < 0 and side != "sell":
+            return False
+        return True
+
     # ---------------------------------------------------------- bar step
     def on_bar(self, bar) -> None:
         cfg = self.cfg
         o, h, l, c = bar.open, bar.high, bar.low, bar.close
         bid_c, ask_c = self._bid_ask(c)
+
+        # indicator feeds (includes current bar - no lookahead beyond this bar)
+        tr = h - l
+        if self._prev_close is not None:
+            tr = max(tr, abs(h - self._prev_close), abs(l - self._prev_close))
+        self._trs.append(tr)
+        self._closes.append(c)
+        self._prev_close = c
 
         # worst-case equity inside the bar (for stop-out): adverse extreme
         worst_buy = self.balance + sum(
@@ -329,9 +399,11 @@ class QuantGridEngine:
             return
 
         # grid adds at intrabar trigger price (EA uses tick stream)
+        if not self._trend_allows(side):     # no counter-trend ladder adds
+            return
         if st.count >= cfg.max_grid_levels or self.halted:
             return
-        step = cfg.step_price()
+        step = self._step_price()
         if side == "buy":
             trigger = st.extreme_price - step
             # walk down level by level within the bar
@@ -385,6 +457,8 @@ class QuantGridEngine:
         if self.halted:
             return
         if self.cfg.grid_mode != "both" and self.cfg.grid_mode != side:
+            return
+        if not self._trend_allows(side):
             return
         st = self._stats(side, False, *self._bid_ask(c))
         if st.count > 0:

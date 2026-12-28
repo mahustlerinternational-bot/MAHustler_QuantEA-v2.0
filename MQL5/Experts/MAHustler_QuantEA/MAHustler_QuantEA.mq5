@@ -66,9 +66,13 @@ input bool     InpResetHaltOnInit    = false;           // Reset equity stop-out
 
 //--- Grid -----------------------------------------------------------
 input group "=== Grid ==="
-input int      InpGridStepPoints     = 150;             // Grid step between levels (points)
+input int      InpGridStepPoints     = 150;             // Grid step between levels (points) - minimum floor
 input int      InpMaxGridLevels      = 8;               // Max grid levels per direction (incl. anchor)
 input int      InpInitialOrders      = 1;               // Anchor positions to open at start
+input bool     InpUseATRStep         = false;           // Scale grid step to volatility (ATR), gold-friendly
+input ENUM_TIMEFRAMES InpATRTimeframe = PERIOD_H1;      // ... ATR timeframe
+input int      InpATRPeriod          = 14;              // ... ATR period
+input double   InpATRStepMultiplier  = 0.4;             // ... effective step = max(step points, ATR x this)
 
 //--- Lot sizing -----------------------------------------------------
 input group "=== Lot sizing ==="
@@ -111,6 +115,10 @@ input int      InpMaxSpreadPoints    = 30;              // Max spread to open ne
 input bool     InpUseTimeFilter      = false;           // Only open new positions in a time window
 input int      InpTimeStartHour      = 8;               // ... window start hour (server time)
 input int      InpTimeEndHour        = 21;              // ... window end hour (server time)
+input bool     InpUseTrendFilter     = false;           // Only trade grids aligned with the trend (gold!)
+input ENUM_TIMEFRAMES InpTrendTimeframe = PERIOD_H1;    // ... trend timeframe
+input int      InpTrendFastPeriod    = 20;              // ... fast EMA period
+input int      InpTrendSlowPeriod    = 50;              // ... slow EMA period
 
 //--- Visuals ---------------------------------------------------------
 input group "=== Visuals ==="
@@ -124,6 +132,9 @@ CTrade         trade;
 bool           g_isHedgingAccount = true;
 datetime       g_lastDraw         = 0;
 datetime       g_lastBlockLog     = 0;
+int            g_maFast           = INVALID_HANDLE;
+int            g_maSlow           = INVALID_HANDLE;
+int            g_atr              = INVALID_HANDLE;
 
 
 struct BasketStats
@@ -271,6 +282,38 @@ string FillingName()
    if(f == ORDER_FILLING_FOK)    return "FOK";
    if(f == ORDER_FILLING_IOC)    return "IOC";
    return "RETURN";
+}
+
+// +1 = uptrend (fast EMA > slow EMA), -1 = downtrend, 0 = unknown/neutral
+int TrendBias()
+{
+   if(!InpUseTrendFilter)                                   return 0;
+   if(g_maFast == INVALID_HANDLE || g_maSlow == INVALID_HANDLE) return 0;
+
+   double f[], s[];
+   ArraySetAsSeries(f, true);
+   ArraySetAsSeries(s, true);
+   if(CopyBuffer(g_maFast, 0, 0, 1, f) < 1) return 0;
+   if(CopyBuffer(g_maSlow, 0, 0, 1, s) < 1) return 0;
+
+   if(f[0] > s[0]) return  1;
+   if(f[0] < s[0]) return -1;
+   return 0;
+}
+
+// Grid spacing in price terms. With ATR scaling enabled the floor is the
+// fixed step; real spacing expands with volatility (gold: ATR swings are big).
+double EffectiveStepPrice()
+{
+   double stepPx = InpGridStepPoints * PointSize();
+   if(InpUseATRStep && g_atr != INVALID_HANDLE)
+   {
+      double a[];
+      ArraySetAsSeries(a, true);
+      if(CopyBuffer(g_atr, 0, 0, 1, a) >= 1 && a[0] > 0.0)
+         stepPx = MathMax(stepPx, a[0] * InpATRStepMultiplier);
+   }
+   return stepPx;
 }
 
 // Throttled logging of WHY an entry was blocked (max one line per 30s)
@@ -517,10 +560,11 @@ void ManageBasket(ENUM_POSITION_TYPE type)
    }
 
    //-- 3) Grid adds ---------------------------------------------------
+   if(!DirectionAllowed(type)) return;         // no counter-trend ladder adds
    if(st.count >= InpMaxGridLevels) return;   // pyramid limit reached
    if(!SpreadOK() || !TimeOK() || HaltActive()) return;
 
-   double stepPx = InpGridStepPoints * PointSize();
+   double stepPx = EffectiveStepPrice();
    bool   add    = false;
    if(type == POSITION_TYPE_BUY  && px <= st.extremePrice - stepPx) add = true;
    if(type == POSITION_TYPE_SELL && px >= st.extremePrice + stepPx) add = true;
@@ -587,9 +631,20 @@ void ManageHedging(ENUM_POSITION_TYPE gridType)
 //+------------------------------------------------------------------+
 bool DirectionAllowed(ENUM_POSITION_TYPE type)
 {
-   if(InpGridMode == GRID_BOTH)      return true;
-   if(InpGridMode == GRID_BUY_ONLY)  return type == POSITION_TYPE_BUY;
-   return type == POSITION_TYPE_SELL;
+   bool gridAllows = true;
+   if(InpGridMode == GRID_BUY_ONLY)  gridAllows = (type == POSITION_TYPE_BUY);
+   if(InpGridMode == GRID_SELL_ONLY) gridAllows = (type == POSITION_TYPE_SELL);
+   if(!gridAllows) return false;
+
+   // Trend filter: only trade in the direction of the higher-timeframe trend.
+   // Neutral/unknown bias leaves both directions allowed (grids like chop).
+   if(InpUseTrendFilter)
+   {
+      int bias = TrendBias();
+      if(bias > 0 && type != POSITION_TYPE_BUY)  return false;
+      if(bias < 0 && type != POSITION_TYPE_SELL) return false;
+   }
+   return true;
 }
 
 //+------------------------------------------------------------------+
@@ -707,6 +762,24 @@ int OnInit()
    if(InpResetHaltOnInit) SetHalt(false);
    if(HaltActive())       Print("QEA: HALT is active from a previous equity stop-out. Set InpResetHaltOnInit=true to clear it.");
 
+   if(InpUseTrendFilter)
+   {
+      g_maFast = iMA(_Symbol, InpTrendTimeframe, InpTrendFastPeriod, 0, MODE_EMA, PRICE_CLOSE);
+      g_maSlow = iMA(_Symbol, InpTrendTimeframe, InpTrendSlowPeriod, 0, MODE_EMA, PRICE_CLOSE);
+      if(g_maFast == INVALID_HANDLE || g_maSlow == INVALID_HANDLE)
+         Print("QEA: WARNING - trend filter handles failed to create; filter inactive (all directions allowed).");
+      else
+         PrintFormat("QEA: trend filter ON %s EMA(%d/%d)", EnumToString(InpTrendTimeframe), InpTrendFastPeriod, InpTrendSlowPeriod);
+   }
+   if(InpUseATRStep)
+   {
+      g_atr = iATR(_Symbol, InpATRTimeframe, InpATRPeriod);
+      if(g_atr == INVALID_HANDLE)
+         Print("QEA: WARNING - ATR handle failed to create; using fixed step points.");
+      else
+         PrintFormat("QEA: ATR step ON %s ATR(%d) x %.2f (floor %d pts)", EnumToString(InpATRTimeframe), InpATRPeriod, InpATRStepMultiplier, InpGridStepPoints);
+   }
+
    trade.SetExpertMagicNumber(InpMagic);
    trade.SetDeviationInPoints(InpSlippagePoints);
    trade.SetTypeFilling(SelectFilling());
@@ -739,6 +812,10 @@ int OnInit()
 
 void OnDeinit(const int reason)
 {
+   if(g_maFast != INVALID_HANDLE) IndicatorRelease(g_maFast);
+   if(g_maSlow != INVALID_HANDLE) IndicatorRelease(g_maSlow);
+   if(g_atr    != INVALID_HANDLE) IndicatorRelease(g_atr);
+
    Comment("");
    string prefix = StringFormat("QEA_%I64d_", InpMagic);
    ObjectDelete(0, prefix + "avg_buy");

@@ -173,3 +173,91 @@ class SmokeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def trend_bars(direction: str, n: int = 300, start: float = 1.1000):
+    """Clean EMA-crossable trend series: monotone drift plus tiny noise."""
+    bars = []
+    price = start
+    drift = 0.0008 if direction == "up" else -0.0008
+    for i in range(n):
+        new_price = price + drift
+        o = price
+        c = new_price
+        h = max(o, c) + 0.0002
+        l = min(o, c) - 0.0002
+        bars.append(Bar(time=str(i), open=o, high=h, low=l, close=c))
+        price = new_price
+    return bars
+
+
+class TrendFilterTest(unittest.TestCase):
+    @staticmethod
+    def _warm_and_go_flat(direction, **cfg_kw):
+        cfg = GridEAConfig(point=0.0001, spread_points=0.0, grid_mode="both",
+                           use_trend_filter=True, trend_fast=5, trend_slow=20,
+                           basket_tp_money=0.0, use_trailing=False,
+                           grid_step_points=5000, **cfg_kw)
+        eng = QuantGridEngine(cfg)
+        bars = trend_bars(direction)
+        for b in bars:
+            eng.on_bar(b)
+        eng.positions.clear()          # wipe to flat; EMAs stay warm
+        eng.peak_profit = {"buy": 0.0, "sell": 0.0}
+        return eng, bars[-1]
+
+    def test_uptrend_blocks_sell_anchor_when_flat(self):
+        eng, last = self._warm_and_go_flat("up")
+        self.assertEqual(eng._trend_bias(), 1)
+        self.assertTrue(eng._trend_allows("buy"))
+        self.assertFalse(eng._trend_allows("sell"))
+        nxt = Bar(time=str(last.time), open=last.close, high=last.close + 0.0005,
+                  low=last.close - 0.0001, close=last.close + 0.0004)
+        eng.on_bar(nxt)
+        sides = {p.side for p in eng.positions}
+        self.assertIn("buy", sides)
+        self.assertNotIn("sell", sides)
+
+    def test_downtrend_blocks_buy_anchor_when_flat(self):
+        eng, last = self._warm_and_go_flat("down")
+        self.assertEqual(eng._trend_bias(), -1)
+        self.assertTrue(eng._trend_allows("sell"))
+        self.assertFalse(eng._trend_allows("buy"))
+        nxt = Bar(time=str(last.time), open=last.close, high=last.close + 0.0001,
+                  low=last.close - 0.0005, close=last.close - 0.0004)
+        eng.on_bar(nxt)
+        sides = {p.side for p in eng.positions}
+        self.assertIn("sell", sides)
+        self.assertNotIn("buy", sides)
+
+    def test_filter_off_by_default(self):
+        cfg = GridEAConfig(point=0.0001, spread_points=0.0, grid_mode="both",
+                           basket_tp_money=0.0, use_trailing=False)
+        eng = QuantGridEngine(cfg)
+        for b in trend_bars("up", 40):
+            eng.on_bar(b)
+        self.assertTrue(any(p.side == "sell" for p in eng.positions))
+
+
+class ATRStepTest(unittest.TestCase):
+    def test_atr_step_widens_grid_spacing(self):
+        # violent ranges: ATR ~ 0.0040 -> step floors at 0.0016 with mult 0.4
+        bars = []
+        price = 1.1000
+        for i in range(30):
+            o = price
+            c = price + (0.0010 if i % 2 == 0 else -0.0010)
+            bars.append(Bar(time=str(i), open=o, high=max(o, c) + 0.0015,
+                            low=min(o, c) - 0.0015, close=c))
+            price = c
+        cfg = GridEAConfig(point=0.0001, spread_points=0.0, use_atr_step=True,
+                           atr_period=5, atr_step_multiplier=0.4,
+                           grid_step_points=10)   # fixed floor only 0.0010
+        eng = QuantGridEngine(cfg)
+        for b in bars:
+            eng.on_bar(b)
+        step = eng._step_price()
+        atr = eng._atr()
+        self.assertIsNotNone(atr)
+        self.assertGreater(step, 0.0010, "ATR step must exceed the fixed floor")
+        self.assertAlmostEqual(step, atr * 0.4, places=6)

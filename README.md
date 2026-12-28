@@ -60,10 +60,11 @@ extra auto-trailing exit the reels skip.
 MQL5/Experts/MAHustler_QuantEA/MAHustler_QuantEA.mq5   # the Expert Advisor
 MQL5/Presets/MAHustler_QuantEA_Aggressive.set          # aggressive profile (tester-ready)
 MQL5/Presets/MAHustler_QuantEA_Survival.set            # robustness-first profile
+MQL5/Presets/MAHustler_QuantEA_Gold.set                # XAUUSD/Gold volatility-aligned profile
 backtester/quant_grid.py                                # reference engine (stdlib only)
 backtester/synthetic.py                                 # regime-switching synthetic data
 backtester/backtest.py                                  # CLI runner
-backtester/test_quant_grid.py                           # 12 unit tests
+backtester/test_quant_grid.py                           # 16 unit tests
 ```
 
 ## Quick start — MetaTrader 5
@@ -99,6 +100,7 @@ load cleanly on any current MT5 build.
 |---|---|---|
 | `MAHustler_QuantEA_Aggressive.set` | The aggressive profile, tuned for Strategy Tester runs (spread filter **off**, halt auto-reset) | 0.10 lot anchor, ×1.30 multiplier, 8 levels, step 150, TP $30, trail $20/$10, hedge at $100, 25% equity stop-out |
 | `MAHustler_QuantEA_Survival.set` | Robustness-first profile (still not a profit promise) | 0.01 lot fixed, 6 levels, step 300, TP $15, trail $10/$5, hedge at $50, 15% equity stop-out |
+| `MAHustler_QuantEA_Gold.set` | XAUUSD/Gold: trend-aligned, ATR-scaled spacing, additive lots | trend filter H1 EMA 20/50 ON, ATR(14) H1 × 0.4 step (floor $5), additive 0.03 lots, 6 levels, cap 2.0 lots, TP $20, trail $12/$6, hedge at $80, 20% equity stop-out |
 
 Both presets set `InpMaxSpreadPoints=0` (filter disabled) — the tester often
 generates wider-than-live spreads, and a spread filter is the #1 reason this EA
@@ -173,6 +175,62 @@ Useful flags: `--grid-mode buy|sell|both`, `--step-points`, `--levels`,
 `--lot-mode fixed|multiplier|additive`, `--basket-tp`, `--trail-start`,
 `--trail-giveback`, `--no-hedging`, `--no-equity-stopout`, `--spread-points`.
 
+## Optimizing for Gold (XAUUSD)
+
+This is the section your tester report forced into existence. The November 2026
+XAUUSDm M1 real-tick run of the aggressive preset ended:
+
+- **Net −$3,721 (−37.2%), Profit Factor 0.77, Sharpe −5.00**
+- Long trades: 313, **90.1% won** · Short trades: 44, **22.7% won**
+- Average win $42.33 vs average loss $247.40 → you need ~85.4% win rate just to
+  break even; you got 81.8%
+- Peak-to-trough balance drawdown 66.34% (leverage 1:2000)
+
+Gold's defining traits for this strategy family: multi-thousand-dollar trends,
+violent two-way ranges, and average true range swings that make a fixed $1.50
+grid step get raided constantly. The fixes are structural, not magic numbers:
+
+1. **Trend filter** (`InpUseTrendFilter=true`, H1 EMA 20/50). Only open grids —
+   and only *add* grid levels — in the direction of the higher-timeframe trend.
+   The report above is exactly this lesson: the long side won 90% of the time;
+   the short ladder was a donation. In an established uptrend, short anchors
+   and short grid adds are simply not opened; exits (TP/trail/stop-out/hedges)
+   are never blocked.
+2. **ATR-scaled grid step** (`InpUseATRStep=true`, H1 ATR(14) × 0.4, floor
+   $5.00). Spacing breathes with volatility instead of being steamrolled by it.
+3. **Additive, tiny lots** (0.03 + 0.03/level, cap 0.15, total ≤ 2.0 lots).
+   At XAUUSD contract 100 oz, 0.03 lots ≈ $3 P/L per $1 move — sized so an
+   8-level ladder cannot hurt you like the 0.10-lot ×1.30 multiplier did.
+4. **Tighter rails**: 6 levels, 20% equity stop-out, additive-only sizing.
+
+Load [`MQL5/Presets/MAHustler_QuantEA_Gold.set`](MQL5/Presets/MAHustler_QuantEA_Gold.set)
+the same way as the other presets.
+
+**The brutally honest part.** No gold configuration has produced profits in our
+testing. On synthetic gold-like data (start $2400, point 0.01, contract 100,
+30k bars), both the unfiltered config (PF 0.80–0.95 across seeds) and the
+trend+ATR config (PF 0.38–0.64) lose — the synthetic regime mix has no durable
+trend to exploit, and the trend filter just kept us out of good chop. The one
+real dataset you have (Nov 2026) favored trend alignment, but a single month is
+not a statistical basis for anything; shipping the gold preset with the filter
+ON encodes that one observation, nothing more.
+
+Why the trend filter might *still* be right for real gold — but must be proven,
+not assumed:
+
+- Your tester result is one month of one symbol. Extend to **≥ 6–12 months of
+  XAUUSDm** and other symbols before believing anything.
+- Run A/B: Gold preset with `InpUseTrendFilter=true` vs `=false` on the same
+  history. If filter-off wins, turn it off. If filter-on wins consistently,
+  keep it. Either decision is legitimate; "the filter feels right" is not.
+- Then forward-test on demo ≥ 1–3 months at micro size.
+
+**Do not treat the gold preset — or any preset — as "optimized for profit." It
+is optimized for *survivability on a volatile, trending instrument*. Whether it
+can be profitable depends entirely on what the extended backtest and the demo
+forward test show you. If those come back negative, the correct configuration
+for you is zero lots.**
+
 ## Evidence: what it actually does
 
 Synthetic regime-switching data, 30,000 one-minute bars (grind / trend / chop),
@@ -240,6 +298,10 @@ None of this is a promise. These numbers describe this synthetic series only.
 | `InpEquityStopOutMoney` | 0.0 | Optional absolute floor (0=off) |
 | `InpMaxSpreadPoints` | 30 | Spread filter for new entries |
 | `InpUseTimeFilter` | false | Restrict entries to a session window |
+| `InpUseATRStep` | false | Grid step = max(step pts, ATR × mult) |
+| `InpATRTimeframe` / `InpATRPeriod` / `InpATRStepMultiplier` | H1 / 14 / 0.4 | ATR scaling parameters |
+| `InpUseTrendFilter` | false | Only trade grids aligned with H1/D1 trend |
+| `InpTrendTimeframe` / `InpTrendFastPeriod` / `InpTrendSlowPeriod` | H1 / 20 / 50 | Trend filter EMAs |
 
 ## How it works internally (MQL5)
 
