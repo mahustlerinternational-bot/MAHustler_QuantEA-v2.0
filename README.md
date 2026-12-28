@@ -60,11 +60,13 @@ extra auto-trailing exit the reels skip.
 MQL5/Experts/MAHustler_QuantEA/MAHustler_QuantEA.mq5   # the Expert Advisor
 MQL5/Presets/MAHustler_QuantEA_Aggressive.set          # aggressive profile (tester-ready)
 MQL5/Presets/MAHustler_QuantEA_Survival.set            # robustness-first profile
-MQL5/Presets/MAHustler_QuantEA_Gold.set                # XAUUSD/Gold volatility-aligned profile
+MQL5/Presets/MAHustler_QuantEA_Gold.set                # XAUUSD/Gold M1 volatility-aligned profile
+MQL5/Presets/MAHustler_QuantEA_Gold_D1.set              # XAUUSD/Gold D1 grid (EXPERIMENTAL)
 backtester/quant_grid.py                                # reference engine (stdlib only)
 backtester/synthetic.py                                 # regime-switching synthetic data
 backtester/backtest.py                                  # CLI runner
 backtester/test_quant_grid.py                           # 16 unit tests
+backtester/walkforward.py                               # walk-forward validator (train/test splits)
 ```
 
 ## Quick start — MetaTrader 5
@@ -100,7 +102,8 @@ load cleanly on any current MT5 build.
 |---|---|---|
 | `MAHustler_QuantEA_Aggressive.set` | The aggressive profile, tuned for Strategy Tester runs (spread filter **off**, halt auto-reset) | 0.10 lot anchor, ×1.30 multiplier, 8 levels, step 150, TP $30, trail $20/$10, hedge at $100, 25% equity stop-out |
 | `MAHustler_QuantEA_Survival.set` | Robustness-first profile (still not a profit promise) | 0.01 lot fixed, 6 levels, step 300, TP $15, trail $10/$5, hedge at $50, 15% equity stop-out |
-| `MAHustler_QuantEA_Gold.set` | XAUUSD/Gold: trend-aligned, ATR-scaled spacing, additive lots | trend filter H1 EMA 20/50 ON, ATR(14) H1 × 0.4 step (floor $5), additive 0.03 lots, 6 levels, cap 2.0 lots, TP $20, trail $12/$6, hedge at $80, 20% equity stop-out |
+| `MAHustler_QuantEA_Gold.set` | XAUUSD/Gold M1: trend-aligned, ATR-scaled spacing, additive lots | trend filter H1 EMA 20/50 ON, ATR(14) H1 × 0.4 step (floor $5), additive 0.03 lots, 6 levels, cap 2.0 lots, TP $20, trail $12/$6, hedge at $80, 20% equity stop-out |
+| `MAHustler_QuantEA_Gold_D1.set` | **EXPERIMENTAL** — the reel's actual D1 context, not M1 scalping | D1 ATR(14) × 0.8 step (floor $15), D1 trend filter, additive 0.05 lots, 6 levels, TP $60, trail $40/$20, 20% equity stop-out. Unvalidated. Test on demo only. |
 
 Both presets set `InpMaxSpreadPoints=0` (filter disabled) — the tester often
 generates wider-than-live spreads, and a spread filter is the #1 reason this EA
@@ -230,6 +233,42 @@ is optimized for *survivability on a volatile, trending instrument*. Whether it
 can be profitable depends entirely on what the extended backtest and the demo
 forward test show you. If those come back negative, the correct configuration
 for you is zero lots.**
+
+## Walk-forward validation — the honest way to "optimize"
+
+`backtester/walkforward.py` grid-searches a small parameter space on rolling
+folds: it optimizes on past bars, then tests the winner on the *next unseen*
+bars. In-sample winners that collapse out-of-sample are noise, and repeated
+across folds, that collapse is the answer you should expect.
+
+```bash
+cd backtester
+python3 walkforward.py --synthetic --bars 24000 --seed 7
+python3 walkforward.py --csv XAUUSDm_M1_20250801_20261130.csv --folds 4 --point 0.01 --contract-size 100 --spread-points 30
+```
+
+Reference run on synthetic gold-like data (this is reproducible, not cherry-picked):
+
+```
+fold 1: train pick {800 pts, 4 lvl, additive} train_net=+3982 -> OOS net=-34, PF 0.995
+fold 2: train pick {800 pts, 6 lvl, additive} train_net=+4208 -> OOS net=-952, PF 0.917
+fold 3: train pick {500 pts, 6 lvl, fixed}    train_net=+3338 -> OOS net=+953, PF 1.301
+out-of-sample folds profitable: 1/3
+VERDICT: NO robust parameterization found on this data.
+```
+
+The pattern — every in-sample champion loses or barely breaks out-of-sample —
+is what "no edge here" looks like. It matches the MT5 real-tick results
+(Aggressive PF 0.77; Gold PF 0.71). If your own walk-forward on real XAUUSD
+history says otherwise, bring the report and we'll scrutinize it together;
+until then the surviving question is not "which preset wins" but "is there a
+preset at all" — and on current evidence, there is not.
+
+**Rules for going further:** every candidate configuration must (1) survive
+walk-forward on ≥ 8–12 months of real-tick data, (2) survive a Strategy Tester
+"every tick" run on D1/H4 (the reel's real context — see Gold_D1 preset,
+*experimental*), (3) forward-test green for 1–3 months on demo. If it fails
+any of these, the correct live configuration is zero lots.
 
 ## Evidence: what it actually does
 

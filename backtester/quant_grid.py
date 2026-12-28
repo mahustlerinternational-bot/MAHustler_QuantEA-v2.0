@@ -124,6 +124,48 @@ class BasketStats:
     profit_money: float = 0.0
 
 
+class _EMATracker:
+    """O(1) seeded exponential moving average."""
+
+    def __init__(self, period: int):
+        if period < 1:
+            period = 1
+        self.period = period
+        self._seed: List[float] = []
+        self.value: Optional[float] = None
+
+    def update(self, x: float) -> Optional[float]:
+        if self.value is None:
+            self._seed.append(x)
+            if len(self._seed) >= self.period:
+                self.value = sum(self._seed[-self.period:]) / self.period
+                self._seed = []
+            return self.value
+        k = 2.0 / (self.period + 1)
+        self.value = (x - self.value) * k + self.value
+        return self.value
+
+
+class _RollingMean:
+    """O(1) rolling mean of the last `period` values."""
+
+    def __init__(self, period: int):
+        if period < 1:
+            period = 1
+        self.period = period
+        self._window: List[float] = []
+        self._sum = 0.0
+
+    def update(self, x: float) -> Optional[float]:
+        self._window.append(x)
+        self._sum += x
+        if len(self._window) > self.period:
+            self._sum -= self._window.pop(0)
+        if len(self._window) < self.period:
+            return None
+        return self._sum / self.period
+
+
 @dataclass
 class CloseEvent:
     kind: str          # 'grid_basket' | 'hedge' | 'all'
@@ -155,9 +197,11 @@ class QuantGridEngine:
         self.close_events: List[CloseEvent] = []
         self.equity_curve: List[float] = []
 
-        self._closes: List[float] = []
-        self._trs: List[float] = []
         self._prev_close: Optional[float] = None
+        self._ema_fast = _EMATracker(cfg.trend_fast) if cfg.use_trend_filter else None
+        self._ema_slow = _EMATracker(cfg.trend_slow) if cfg.use_trend_filter else None
+        self._atr_mean = _RollingMean(cfg.atr_period) if cfg.use_atr_step else None
+        self._cur_atr: Optional[float] = None
 
     # ---------------------------------------------------------- helpers
     def _next_ticket(self) -> int:
@@ -275,36 +319,16 @@ class QuantGridEngine:
         return None
 
     # ----------------------------------------------------- indicators
-    @staticmethod
-    def _ema(values: List[float], period: int) -> Optional[float]:
-        if len(values) < period:
-            return None
-        sma = sum(values[:period]) / period
-        ema = sma
-        k = 2.0 / (period + 1)
-        for v in values[period:]:
-            ema = (v - ema) * k + ema
-        return ema
-
-    def _atr(self) -> Optional[float]:
-        n = self.cfg.atr_period
-        if len(self._trs) < n:
-            return None
-        return sum(self._trs[-n:]) / n
-
     def _step_price(self) -> float:
         step = self.cfg.step_price()
-        if self.cfg.use_atr_step:
-            atr = self._atr()
-            if atr is not None and atr > 0:
-                step = max(step, atr * self.cfg.atr_step_multiplier)
+        if self._cur_atr is not None and self._cur_atr > 0:
+            step = max(step, self._cur_atr * self.cfg.atr_step_multiplier)
         return step
 
     def _trend_bias(self) -> int:
-        if not self.cfg.use_trend_filter:
+        if self._ema_fast is None:
             return 0
-        fast = self._ema(self._closes, self.cfg.trend_fast)
-        slow = self._ema(self._closes, self.cfg.trend_slow)
+        fast, slow = self._ema_fast.value, self._ema_slow.value
         if fast is None or slow is None:
             return 0
         if fast > slow:
@@ -331,15 +355,18 @@ class QuantGridEngine:
         tr = h - l
         if self._prev_close is not None:
             tr = max(tr, abs(h - self._prev_close), abs(l - self._prev_close))
-        self._trs.append(tr)
-        self._closes.append(c)
+        if self._atr_mean is not None:
+            self._cur_atr = self._atr_mean.update(tr)
+        if self._ema_fast is not None:
+            self._ema_fast.update(c)
+            self._ema_slow.update(c)
         self._prev_close = c
 
         # worst-case equity inside the bar (for stop-out): adverse extreme
         worst_buy = self.balance + sum(
             ((l if p.side == "buy" else h) - p.open_price) * p.lots * cfg.contract_size
             * (1 if p.side == "buy" else -1) for p in self.positions)
-        if self._equity_stopout_check(worst_buy):
+        if not self.halted and self._equity_stopout_check(worst_buy):
             self._close_all(l if any(p.side == "buy" for p in self.positions) else h,
                             "equity stop-out")
             self.halted = True

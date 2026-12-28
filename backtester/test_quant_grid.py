@@ -257,7 +257,7 @@ class ATRStepTest(unittest.TestCase):
         for b in bars:
             eng.on_bar(b)
         step = eng._step_price()
-        atr = eng._atr()
+        atr = eng._cur_atr
         self.assertIsNotNone(atr)
         self.assertGreater(step, 0.0010, "ATR step must exceed the fixed floor")
         self.assertAlmostEqual(step, atr * 0.4, places=6)
