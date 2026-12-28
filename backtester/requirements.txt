@@ -1,0 +1,2 @@
+# Runtime dependencies: none. The backtester is stdlib-only (Python >= 3.8).
+# Optional ecosystem packages (NOT required): MetaTrader5, matplotlib

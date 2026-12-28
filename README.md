@@ -1,2 +1,214 @@
-# MAHustler_QuantEA-v2.0
-MAHustler_QuantEA-v2.0 
+# MAHustler QuantEA v2.0
+
+**High-frequency grid scalping Expert Advisor for MetaTrader 5** — grid entries,
+basket take-profit, **auto-trailing once the basket is in profit**, and optional
+reel-style hedging to hold equity through drawdowns. Ships with a Python
+reference backtester so you can sanity-check the logic before MetaTrader ever
+touches a live feed.
+
+Inspired by the viral grid/hedging reels circulating on YouTube Shorts (e.g.
+*"Make HUGE Money with Grid Hedging. #shorts"*, Boxxocode, July 2026), which
+build an MT5 grid + hedging robot with the fxDreema visual builder. This
+project implements the same strategy family as **native MQL5**, with the
+extra auto-trailing exit the reels skip.
+
+> ## ⚠️ READ THIS FIRST — RISK DISCLOSURE
+>
+> - **Grid + martingale-style lot growth destroys accounts.** That is the
+>   defining risk of this strategy family, not a bug. Many small wins are paid
+>   for by occasional very large losses.
+> - Our own synthetic backtest (see [Evidence](#evidence-what-it-actually-does))
+>   shows a **~74% win rate with a profit factor below 1.0** on this data —
+>   the textbook grid-scalping profile. It is *not* free money.
+> - **Nothing here guarantees profit.** Past performance — synthetic or real —
+>   does not predict future results.
+> - The shipped defaults are **AGGRESSIVE** (per project choice). Treat them as
+>   a stress-test configuration, not as recommended settings.
+> - **Use a demo account for weeks before risking real money.** Never trade
+>   money you cannot afford to lose completely.
+> - This is a software engineering project, **not financial advice**. You are
+>   solely responsible for your trading decisions and for complying with the
+>   laws and brokerage terms that apply to you.
+
+---
+
+## What it does
+
+1. **Anchor entry** — opens a small anchor position once flat (per direction).
+2. **Grid ladder** — as price moves against the basket by `GridStepPoints`,
+   adds the next level (`MaxGridLevels` max, lots per `LotMode`:
+   fixed / multiplier / additive).
+3. **Basket take-profit** — the whole basket closes when aggregate floating
+   P/L reaches `BasketTakeProfitMoney` (or `BasketTakeProfitPoints`).
+4. **Auto-trailing once in profit** — when basket P/L reaches
+   `TrailStartMoney`, a peak tracker arms (persisted in MT5 Global Variables,
+   survives EA restarts). If P/L retraces `TrailGivebackMoney` from the peak,
+   the basket is closed and the profit is locked. No tick-by-tick grid babysitting
+   needed.
+5. **Hedging (reel style)** — when basket floating loss reaches
+   `HedgeTriggerMoney`, an opposing hedge is opened sized
+   `HedgeLotMultiplier × grid lots` (topped up as the grid grows, capped by
+   `MaxHedgeLots`). Hedges close when the basket recovers to within
+   `HedgeCloseLossMoney` of breakeven, or when the basket closes.
+6. **Safety rails** — equity stop-out (closes everything and HALTS, persists
+   across restarts), `MaxTotalLots` exposure cap, spread filter, optional
+   session time filter, per-direction grids (`Buy` / `Sell` / `Both`).
+
+## Repository layout
+
+```
+MQL5/Experts/MAHustler_QuantEA/MAHustler_QuantEA.mq5   # the Expert Advisor
+backtester/quant_grid.py                                # reference engine (stdlib only)
+backtester/synthetic.py                                 # regime-switching synthetic data
+backtester/backtest.py                                  # CLI runner
+backtester/test_quant_grid.py                           # 12 unit tests
+```
+
+## Quick start — MetaTrader 5
+
+1. Copy `MQL5/Experts/MAHustler_QuantEA/MAHustler_QuantEA.mq5` into your
+   terminal's `MQL5\Experts\` folder
+   (e.g. `File → Open Data Folder → MQL5\Experts`).
+2. Open it in **MetaEditor** (`F4` from MT5) and press **F7** to compile.
+   It is written for current MT5 builds and uses `input group` syntax.
+3. Attach the EA to an **M1/M5 chart** (or any timeframe the EA is on — grid
+   logic is tick-driven, timeframe only affects visuals).
+4. Enable **Algo Trading** in the toolbar, and allow the EA to trade.
+5. For `GridMode = Both` and for hedging to make sense, your account must be a
+   **hedging-mode** account (`ACCOUNT_MARGIN_MODE_RETAIL_HEDGING`). On netting
+   accounts the EA warns, runs grid-only, and disables hedges.
+6. Install on a small demo account first. Watch the chart panel and
+   `Experts`/`Journal` tabs for `QEA:` log lines.
+
+### Resetting an equity stop-out halt
+
+If the equity stop-out fires, the EA closes everything and writes a halt flag
+(persisted in MT5 Global Variables). New entries stay blocked across restarts.
+To clear it, set **`InpResetHaltOnInit = true`**, restart the EA, then set it
+back to false.
+
+## Quick start — Python backtester
+
+Stdlib only. No `pip install` required (Python ≥ 3.8).
+
+```bash
+cd backtester
+python3 -m unittest test_quant_grid -v          # 12 tests, all passing
+python3 backtest.py --synthetic --bars 30000 --seed 7
+```
+
+Feed real history (CSV with `open,high,low,close` columns — MT5 exports and
+semicolon-delimited files are auto-detected):
+
+```bash
+python3 backtest.py --csv EURUSD_M1.csv --balance 10000 --base-lot 0.10
+python3 backtest.py --csv EURUSD_M1.csv --equity-csv equity.csv --json metrics.json
+```
+
+Useful flags: `--grid-mode buy|sell|both`, `--step-points`, `--levels`,
+`--lot-mode fixed|multiplier|additive`, `--basket-tp`, `--trail-start`,
+`--trail-giveback`, `--no-hedging`, `--no-equity-stopout`, `--spread-points`.
+
+## Evidence: what it actually does
+
+Synthetic regime-switching data, 30,000 one-minute bars (grind / trend / chop),
+spread 8 points, starting balance **$10,000**, both-direction grid,
+aggressive defaults:
+
+| Seed | Final | Return | Max DD | Win rate | Profit factor | Stop-outs |
+|------|-------|--------|--------|----------|---------------|-----------|
+| 7    | $4,058 | −59.4% | 62.9%  | 73.7%    | 0.88          | 1         |
+| 99   | $8,107 | −18.9% | 20.4%  | 72.4%    | 0.85          | 1         |
+| 42   | $9,337 | −6.6%  | 14.1%  | 77.6%    | 0.96          | 1         |
+
+(Reproduce with `python3 backtest.py --synthetic --bars 30000 --seed <n>`.)
+
+**What this tells you:** the "aggressive reel" configuration bleeds slowly and
+is periodically holed by trend regimes — exactly the failure mode grid social
+media posts don't show you. The hedging rails soften *some* drawdowns but do
+not remove the tail risk, because a hedge locks in the basket's cost of being
+wrong. If you use this EA, tune it (wider step, no multiplier, tighter equity
+stop-out, single direction aligned with a higher-timeframe trend) and
+**validate on real tick data in the MT5 Strategy Tester** before going live.
+
+Suggested less-hostile starting point (still high risk):
+`InpLotMode=fixed`, `InpBaseLot=0.01`, `InpGridStepPoints=300`,
+`InpMaxGridLevels=6`, `InpHedgeTriggerMoney=50`,
+`InpEquityStopOutPct=15`, `InpBasketTPMoney=15`.
+
+None of this is a promise. These numbers describe this synthetic series only.
+
+## Input reference (aggressive defaults as shipped)
+
+| Input | Default | Meaning |
+|---|---|---|
+| `InpMagic` | 20261228 | Magic number; hedge positions use *magic+1* |
+| `InpGridMode` | `GRID_BOTH` | Buy / sell / both grids (both = hedging account) |
+| `InpSlippagePoints` | 20 | Max deviation for executions |
+| `InpGridStepPoints` | 150 | Grid spacing (points) |
+| `InpMaxGridLevels` | 8 | Hard cap on levels incl. anchor |
+| `InpInitialOrders` | 1 | Anchor positions per direction |
+| `InpLotMode` | `LOT_MULTIPLIER` | fixed / multiplier / additive |
+| `InpBaseLot` | 0.10 | Anchor lot |
+| `InpLotMultiplier` | 1.30 | Lot growth per level |
+| `InpLotAdditiveStep` | 0.05 | Additive increment per level |
+| `InpMaxLot` | 2.00 | Per-position lot cap |
+| `InpMaxTotalLots` | 20.0 | Total grid exposure cap (both directions) |
+| `InpBasketTPMoney` | 30.00 | Close basket at this floating P/L (0=off) |
+| `InpBasketTPPoints` | 0 | Alternative TP in points from avg price (0=off) |
+| `InpUseTrailing` | true | **Auto-trailing once in profit** |
+| `InpTrailStartMoney` | 20.00 | Arm trailing at this P/L |
+| `InpTrailGivebackMoney` | 10.00 | Exit when P/L falls this far from peak |
+| `InpUseHedging` | true | Opposite-direction hedge on deep loss |
+| `InpHedgeTriggerMoney` | 100.00 | Loss that opens/tops-up the hedge |
+| `InpHedgeCloseLossMoney` | 5.00 | Close hedge when basket within this of breakeven |
+| `InpHedgeLotMultiplier` | 1.00 | Hedge lots = grid lots × this |
+| `InpMaxHedgeLots` | 10.0 | Hedge lot cap per direction |
+| `InpTopUpHedge` | true | Increase hedge as grid grows |
+| `InpCloseHedgeOnBasket` | true | Close hedges when basket closes |
+| `InpHedgeTakeProfitMoney` | 0 | Optional standalone hedge TP (0=off) |
+| `InpUseEquityStopOut` | true | Close everything + halt at equity floor |
+| `InpEquityStopOutPct` | 25.0 | Floor as % of balance drawdown |
+| `InpEquityStopOutMoney` | 0.0 | Optional absolute floor (0=off) |
+| `InpMaxSpreadPoints` | 30 | Spread filter for new entries |
+| `InpUseTimeFilter` | false | Restrict entries to a session window |
+
+## How it works internally (MQL5)
+
+- **Stateless basket accounting** — every tick re-derives basket stats
+  (count, volume-weighted avg price, extreme open price, floating P/L incl.
+  swap/commission) directly from open positions. Restarting the EA mid-basket
+  loses nothing except the trailing peak, which is persisted in MT5 Global
+  Variables (`QEA_<symbol>_PK_BUY/SELL`) along with the halt flag
+  (`QEA_<symbol>_HALT`).
+- **Hedging account detection** — `ACCOUNT_MARGIN_MODE_RETAIL_HEDGING`; on
+  netting accounts, `Both` grids and hedges are disabled with a warning.
+- **No SL/TP on orders** — exits are basket-level (TP / trailing), managed in
+  code; per-position SL/TP would cut the ladder asymmetrically.
+- **Grid add rule** — BUY adds when bid ≤ (lowest buy open) − step; SELL adds
+  when ask ≥ (highest sell open) + step. Intrabar execution model is mirrored
+  in the Python engine via bar high/low triggers.
+- **Equity stop-out** — worst-case intrabar equity is checked first every tick;
+  breach closes **all** grid and hedge positions and halts the EA until
+  `InpResetHaltOnInit=true`.
+
+## Validation record
+
+- Python reference engine: **12/12 unit tests pass**
+  (grid spacing, lot ladder, basket TP, trailing arm/giveback, hedge
+  trigger/close, equity stop-out, determinism, smoke).
+- End-to-end synthetic runs: see Evidence table above; outputs reproducible via
+  the commands shown.
+- The `.mq5` file has been carefully reviewed and is ASCII-clean, but it has
+  **not been compiled inside MetaEditor in this environment** (no MT5 toolchain
+  available). Compile with F7 and test in the Strategy Tester before any live
+  use. If compilation warnings/errors appear on your terminal build, please
+  open an issue with the exact Experts-tab text.
+
+## License & attribution
+
+Code in this repository: [MIT](LICENSE). "MetaTrader", "MT5", "fxDreema" are
+trademarks of their respective owners. The referenced shorts are educational
+content by Boxxocode; nothing here is endorsed by, or affiliated with, that
+channel or any broker linked in its description. No profit claims are made or
+implied. Not financial advice; not an offer or solicitation to trade.

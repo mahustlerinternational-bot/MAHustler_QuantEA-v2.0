@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Backtest outputs
+backtester/output/
+*.equity.csv
+equity_curve*.csv
+metrics*.json
+
+# OS / editors
+.DS_Store
+Thumbs.db
+*.swp
+*.bak
